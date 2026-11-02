@@ -76,14 +76,14 @@ export function AboutDialog() {
 
         <h3 className="mt-4 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Privacy</h3>
         <ul className="mt-1 text-sm space-y-1 text-slate-700 dark:text-slate-300 list-disc pl-5">
-          <li>Metadata you load is parsed in memory on the server and dropped after a short cache period; it is never stored.</li>
+          <li>Metadata you load is parsed in memory on the server and dropped after a short cache period; it is never written to disk.</li>
           <li>
             Credentials you enter are kept in this browser tab only and forwarded to the OData service with each request over HTTPS.
             They are never stored, logged or included in usage statistics.
           </li>
           <li>
-            Anonymous usage statistics (page views, OData version, number of types, country) help improve the tool; no IP addresses,
-            no service content, no credentials.
+            Usage statistics (page views, service address without query, OData version, number of types, country) help improve the
+            tool; no raw IP addresses, no credentials. See the privacy policy.
           </li>
         </ul>
 

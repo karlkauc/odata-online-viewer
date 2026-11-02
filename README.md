@@ -3,7 +3,7 @@
 [![Try it live](https://img.shields.io/badge/try%20it%20live-odata--viewer.online-2563eb)](https://www.odata-viewer.online/?utm_source=github&utm_medium=readme)
 
 **See what an OData service contains, how its entities relate, and what data it returns —
-right in your browser. No install, no account, nothing stored.**
+right in your browser. No install, no account, files not stored.**
 
 Open <https://www.odata-viewer.online>, paste the URL of an OData service (or its `$metadata`),
 and the viewer turns the raw EDMX into a browsable tree, an entity-relationship diagram and a
@@ -50,8 +50,9 @@ SharePoint, Business Central and any other OData API.
 
 ## Your data stays with you
 
-- **Nothing is stored.** Metadata is parsed in memory and dropped from a short-lived cache. Query
-  results go straight to your browser.
+- **Your files are not stored.** Metadata is parsed in memory and dropped from a short-lived cache.
+  Query results go straight to your browser. The public site keeps pseudonymous usage statistics; see
+  `/privacy` and `docs/USAGE_STATS.md`.
 - **Credentials are never kept.** Login data is only sent over HTTPS, passed on with each request
   and forgotten when you close the tab.
 - **No account, no login, no tracking scripts.**
