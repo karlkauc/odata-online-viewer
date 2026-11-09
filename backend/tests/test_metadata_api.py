@@ -164,6 +164,21 @@ def test_markdown_fence_is_removed_with_a_notice(client: TestClient) -> None:
     assert any("Markdown code fence" in n for n in r.json()["notices"])
 
 
+def test_repeated_xml_declaration_is_removed_with_a_notice(client: TestClient) -> None:
+    body = NORTHWIND_V4.decode().split("?>", 1)[1] if NORTHWIND_V4.startswith(b"<?xml") else NORTHWIND_V4.decode()
+    doubled = '<?xml version="1.0" encoding="utf-8"?>\n<?xml version="1.0"?>\n' + body.lstrip()
+    r = client.post("/api/metadata/text", json={"content": doubled, "filename": "x.xml"})
+    assert r.status_code == 200, r.text
+    assert any("more than once" in n for n in r.json()["notices"])
+
+
+def test_text_before_a_late_declaration_is_quoted(client: TestClient) -> None:
+    content = "<!-- exported -->\n<?xml version='1.0'?><edmx:Edmx/>"
+    r = client.post("/api/metadata/text", json={"content": content, "filename": "x.xml"})
+    assert r.status_code == 400
+    assert "(before it: '<!-- exported -->')" in r.json()["detail"]
+
+
 def test_expired_metadata_is_404(client: TestClient) -> None:
     r = client.get("/api/metadata/0123456789abcdef0123456789abcdef")
     assert r.status_code == 404
