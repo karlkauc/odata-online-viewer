@@ -101,12 +101,13 @@ _ANNOTATION_VALUE_ATTRS = (
 
 
 def _local(el: etree._Element) -> str:
-    return etree.QName(el).localname
+    # Same as etree.QName(el).localname for elements, without building a QName
+    # (this runs a few hundred thousand times for a large SAP service).
+    return el.tag.rpartition("}")[2]
 
 
 def _children(el: etree._Element, *names: str) -> list[etree._Element]:
-    wanted = set(names)
-    return [c for c in el if isinstance(c.tag, str) and _local(c) in wanted]
+    return [c for c in el if isinstance(tag := c.tag, str) and tag.rpartition("}")[2] in names]
 
 
 def _child(el: etree._Element, name: str) -> etree._Element | None:
@@ -158,6 +159,8 @@ class _Context:
     # Index of qualified name → structured/enum/typedef/operation/container
     index: dict[str, Any] = field(default_factory=dict)
     entity_types: dict[str, EntityType] = field(default_factory=dict)
+    # id(node) → member name → member, built on first use by _resolve_target
+    members: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     def qualify(self, name: str | None) -> str | None:
         """Replace a schema alias by its namespace (``Self.Person`` → ``NS.Person``)."""
@@ -279,10 +282,12 @@ def _inline_annotations(el: etree._Element, ctx: _Context) -> list[Annotation]:
         if not term:
             continue
         result.append(_xml_annotation(ann, ctx))
-    nsmap = {uri: prefix for prefix, uri in (el.nsmap or {}).items() if prefix}
+    nsmap: dict[str, str] | None = None  # el.nsmap walks the ancestors: only when needed
     for key, value in el.attrib.items():
         if not key.startswith("{"):
             continue
+        if nsmap is None:
+            nsmap = {uri: prefix for prefix, uri in (el.nsmap or {}).items() if prefix}
         uri, _, local = key[1:].partition("}")
         prefix = nsmap.get(uri) or ("sap" if uri == _SAP_NS else "m" if uri == _M_NS else None)
         if prefix is None:
@@ -705,19 +710,30 @@ def _finish_v2_bindings(model_schemas: list[Schema], ctx: _Context) -> None:
         for container in schema.containers:
             for s in container.entity_sets:
                 sets_by_name[s.name] = s
+    # Hub types (a user or company entity) carry thousands of navigations and
+    # appear in as many association sets: look navigations up by association
+    # instead of scanning them all for every set end.
+    navs_by_type: dict[str, dict[str, list[NavigationProperty]]] = {}
+    bound_paths: dict[int, set[str]] = {}
     for association, role, set_name, target_set in pending:
         entity_set = sets_by_name.get(set_name)
         entity_type = ctx.entity_types.get(entity_set.entity_type) if entity_set else None
         if entity_set is None or entity_type is None:
             continue
-        for nav in _iter_navigations(entity_type, ctx):
+        by_relationship = navs_by_type.get(entity_type.qualified_name)
+        if by_relationship is None:
+            by_relationship = {}
+            for nav in _iter_navigations(entity_type, ctx):
+                by_relationship.setdefault(nav.relationship or "", []).append(nav)
+            navs_by_type[entity_type.qualified_name] = by_relationship
+        paths = bound_paths.get(id(entity_set))
+        if paths is None:
+            paths = bound_paths[id(entity_set)] = {b.path for b in entity_set.navigation_bindings}
+        for nav in by_relationship.get(association, ()):
             # The From end of the navigation is this set's role in the association.
-            if (
-                nav.relationship == association
-                and _from_role(nav, ctx) == role
-                and not any(b.path == nav.name for b in entity_set.navigation_bindings)
-            ):
+            if _from_role(nav, ctx) == role and nav.name not in paths:
                 entity_set.navigation_bindings.append(NavigationBinding(path=nav.name, target=target_set))
+                paths.add(nav.name)
 
 
 def _iter_navigations(entity_type: EntityType, ctx: _Context):
@@ -771,28 +787,38 @@ def _apply_external_annotations(schema_el: etree._Element, ctx: _Context) -> int
     return applied
 
 
+_OVERLOAD_RE = re.compile(r"\(.*\)$")
+_MEMBER_ATTRS = (
+    "properties",
+    "navigation_properties",
+    "entity_sets",
+    "singletons",
+    "operation_imports",
+    "members",
+)
+
+
 def _resolve_target(target: str, ctx: _Context) -> Any | None:
     # Strip operation overload signature: NS.Func(NS.Type) → NS.Func
-    base, _, member = re.sub(r"\(.*\)$", "", target).partition("/")
+    base, _, member = _OVERLOAD_RE.sub("", target).partition("/")
     node = ctx.index.get(base)
     if node is None:
         return None
     if not member:
         return node
-    for attr in (
-        "properties",
-        "navigation_properties",
-        "entity_sets",
-        "singletons",
-        "operation_imports",
-        "members",
-    ):
-        items = getattr(node, attr, None)
-        if items:
-            for item in items:
-                if getattr(item, "name", None) == member:
-                    return item
-    return None
+    # SAP services annotate every property in its own <Annotations> block; a
+    # scan over the members per block is quadratic in the members of a type.
+    members = ctx.members.get(id(node))
+    if members is None:
+        members = {}
+        for attr in _MEMBER_ATTRS:
+            for item in getattr(node, attr, None) or ():
+                name = getattr(item, "name", None)
+                if name is not None:
+                    # First match wins, in the order the attributes are listed.
+                    members.setdefault(name, item)
+        ctx.members[id(node)] = members
+    return members.get(member)
 
 
 # ---------------------------------------------------------------------------
@@ -1369,15 +1395,22 @@ def _finish(model: ServiceModel, ctx: _Context, *, extra_annotations: int) -> No
                 break
             base = parent.base_type
     # Partner multiplicities (V4): the far end tells how many of *us* it sees.
+    # Dataverse-style hub types (systemuser) carry thousands of partnered
+    # navigations: look partners up by name instead of scanning per navigation.
+    navs_by_name: dict[str, dict[str, NavigationProperty]] = {}
     for et in list(ctx.entity_types.values()) + [ct for s in model.schemas for ct in s.complex_types]:
         for nav in et.navigation_properties:
             if nav.source_multiplicity is None and nav.partner:
                 target = ctx.entity_types.get(nav.target_type)
-                partner = (
-                    next((n for n in target.navigation_properties if n.name == nav.partner), None)
-                    if target
-                    else None
-                )
+                if target is None:
+                    continue
+                by_name = navs_by_name.get(target.qualified_name)
+                if by_name is None:
+                    by_name = {}
+                    for n in target.navigation_properties:
+                        by_name.setdefault(n.name, n)  # first match, as before
+                    navs_by_name[target.qualified_name] = by_name
+                partner = by_name.get(nav.partner)
                 if partner is not None:
                     nav.source_multiplicity = partner.multiplicity
     # Default container
