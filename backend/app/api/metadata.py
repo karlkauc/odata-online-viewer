@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import logging
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
@@ -49,15 +53,64 @@ class UrlPayload(BaseModel):
     auth: AuthPayload | None = None
 
 
+_gc_lock = threading.Lock()
+_gc_pauses = 0
+_gc_was_enabled = False
+
+
+@contextmanager
+def _gc_paused() -> Iterator[None]:
+    """Hold off the cyclic garbage collector while a model is built.
+
+    A large service turns into a few hundred thousand objects; every full
+    collection walks all of them again (about a quarter of the parse time for a
+    28 MB Dataverse $metadata). Parsing creates almost no cyclic garbage, so the
+    collector only resumes once the last concurrent parse is done.
+    """
+    global _gc_pauses, _gc_was_enabled
+    with _gc_lock:
+        if _gc_pauses == 0:
+            _gc_was_enabled = gc.isenabled()
+            gc.disable()
+        _gc_pauses += 1
+    try:
+        yield
+    finally:
+        with _gc_lock:
+            _gc_pauses -= 1
+            if _gc_pauses == 0 and _gc_was_enabled:
+                gc.enable()
+
+
+def model_response(model: ServiceModel) -> Response:
+    """The model as JSON, byte for byte what FastAPI would send for
+    ``response_model=ServiceModel``, minus its second validation pass over every
+    object. Called in the worker thread, so a large model does not block the
+    event loop while it is serialized."""
+    return Response(model.model_dump_json(), media_type="application/json")
+
+
+async def _respond_in_thread(fn: Callable[..., ServiceModel], *args: object, **kwargs: object) -> Response:
+    # to_thread copies the ContextVar that ``emit`` reads.
+    return await asyncio.to_thread(lambda: model_response(fn(*args, **kwargs)))
+
+
 def _first_namespace(model: ServiceModel) -> str | None:
     return model.schemas[0].namespace if model.schemas else None
+
+
+# Memory a parsed model takes per character of source text, the text itself
+# included: 15–22 measured from the bundled samples to a 23 MB Dataverse
+# $metadata (Python 3.12). The old guess of 4 let the cache keep a 500 MB model
+# while the next large upload parsed, and Cloud Run killed the instance (1 GiB).
+MODEL_BYTES_PER_CHAR = 20
 
 
 def _store(model: ServiceModel, text: str, *, key_extra: str = "") -> ServiceModel:
     digest = hashlib.sha256(text.encode("utf-8") + key_extra.encode("utf-8")).hexdigest()[:32]
     model.metadata_id = digest
     # The parsed model takes a few times the source text.
-    metadata_cache.put(digest, StoredMetadata(model=model, text=text), size=len(text) * 4)
+    metadata_cache.put(digest, StoredMetadata(model=model, text=text), size=len(text) * MODEL_BYTES_PER_CHAR)
     return model
 
 
@@ -76,8 +129,11 @@ def _parse_and_store(
     # For URL loads ``filename`` is the requested $metadata URL (no session segments from redirects).
     name = schema_display_name("url" if source in ("url", "sample") else source, filename)
     cleaned, repairs = clean_input(data)
+    # Make room first: the oldest cached models go before this one is built, not after.
+    metadata_cache.reserve(len(cleaned) * MODEL_BYTES_PER_CHAR)
     try:
-        parsed = parse_metadata(cleaned, content_type=content_type)
+        with _gc_paused():
+            parsed = parse_metadata(cleaned, content_type=content_type)
     except (MetadataError, SecurityError) as exc:
         detail = str(exc)
         emit(
@@ -240,29 +296,29 @@ def _describe_http_error(exc: FetchHttpError, url: str, had_auth: bool) -> str:
 
 @router.post("/metadata/upload", response_model=ServiceModel)
 @limiter.limit(WRITE_LIMIT)
-async def upload_metadata(request: Request, file: UploadFile) -> ServiceModel:
+async def upload_metadata(request: Request, file: UploadFile) -> Response:
     content = await read_upload(file, event_type="metadata_load")
-    # Parsing and fetching run off the event loop: one large document or slow
-    # service would otherwise stall every request of this single-process app.
-    # to_thread copies the ContextVar that ``emit`` reads.
-    return await asyncio.to_thread(
+    # Parsing, fetching and serializing run off the event loop: one large
+    # document or slow service would otherwise stall every request of this
+    # single-process app.
+    return await _respond_in_thread(
         _parse_and_store, content, filename=file.filename or "metadata.xml", source="upload"
     )
 
 
 @router.post("/metadata/text", response_model=ServiceModel)
 @limiter.limit(WRITE_LIMIT)
-async def upload_metadata_text(request: Request, payload: TextPayload) -> ServiceModel:
+async def upload_metadata_text(request: Request, payload: TextPayload) -> Response:
     stripped = payload.content.lstrip()
     data = payload.content.encode("utf-8") if stripped.startswith("{") else utf8_bytes(payload.content)
     reject_oversized_text(data, event_type="metadata_load", filename=payload.filename)
-    return await asyncio.to_thread(_parse_and_store, data, filename=payload.filename, source="text")
+    return await _respond_in_thread(_parse_and_store, data, filename=payload.filename, source="text")
 
 
 @router.post("/metadata/url", response_model=ServiceModel)
 @limiter.limit(WRITE_LIMIT)
-async def upload_metadata_url(request: Request, payload: UrlPayload) -> ServiceModel:
-    return await asyncio.to_thread(load_from_url, payload.url, payload.auth)
+async def upload_metadata_url(request: Request, payload: UrlPayload) -> Response:
+    return await _respond_in_thread(load_from_url, payload.url, payload.auth)
 
 
 def get_stored(metadata_id: str) -> StoredMetadata:
@@ -274,8 +330,8 @@ def get_stored(metadata_id: str) -> StoredMetadata:
 
 @router.get("/metadata/{metadata_id}", response_model=ServiceModel)
 @limiter.limit(READ_LIMIT)
-async def get_metadata(request: Request, metadata_id: str) -> ServiceModel:
-    return get_stored(metadata_id).model
+async def get_metadata(request: Request, metadata_id: str) -> Response:
+    return await asyncio.to_thread(model_response, get_stored(metadata_id).model)
 
 
 @router.get("/metadata/{metadata_id}/source")

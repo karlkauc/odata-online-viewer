@@ -19,7 +19,7 @@ gcloud run deploy odata-online-viewer \
   --region "$REGION" \
   --allow-unauthenticated \
   --ingress all \
-  --memory 1Gi \
+  --memory 2Gi \
   --cpu 1 \
   --concurrency 20 \
   --max-instances 5 \
@@ -28,8 +28,10 @@ gcloud run deploy odata-online-viewer \
   --set-env-vars LOG_LEVEL=INFO,MAX_UPLOAD_MB=50,CACHE_TTL_MIN=60,CACHE_MAX_ENTRIES=64,FETCH_MAX_RESPONSE_MB=10,DATA_TIMEOUT_SECONDS=30,DATA_MAX_RESPONSE_MB=5
 ```
 
-- **Memory 1Gi:** lxml parsing + the in-memory model of large (SAP) services are
-memory-hungry; size against the largest services you expect. `FETCH_MAX_RESPONSE_MB`
+- **Memory 2Gi:** lxml parsing + the in-memory model of large services are
+memory-hungry: a 28 MB Dataverse `$metadata` peaks near 1 GiB while it parses, and
+the cached model takes about 20× its source text (`MODEL_BYTES_PER_CHAR`). With 1Gi
+Cloud Run killed instances whenever a second large upload parsed next to a cached one. `FETCH_MAX_RESPONSE_MB`
 and `DATA_MAX_RESPONSE_MB` bound worst-case memory per request.
 - **Concurrency 20 / max-instances:** caps cost and parallel heavy parses. Tune
   with load tests. Lower concurrency = more isolation per request.

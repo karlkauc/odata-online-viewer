@@ -63,7 +63,7 @@ SECRETS+=',MAXMIND_LICENSE_KEY=odataviewer-maxmind-license-key:latest'
 echo ">> deploying $SERVICE to $PROJECT/$REGION"
 gcloud run deploy "$SERVICE" --source . --region "$REGION" --project "$PROJECT" \
   --allow-unauthenticated --ingress all \
-  --memory 1Gi --cpu 1 --concurrency 20 --max-instances 5 --timeout 120 \
+  --memory 2Gi --cpu 1 --concurrency 20 --max-instances 5 --timeout 120 \
   --session-affinity \
   --set-env-vars "$ENV_VARS" \
   --update-secrets "$SECRETS"

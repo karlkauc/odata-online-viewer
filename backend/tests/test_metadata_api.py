@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import json
 from collections.abc import Iterator
@@ -11,11 +12,13 @@ from pathlib import Path
 import openpyxl
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 
 import app.api.data as data_module
 import app.api.metadata as metadata_module
 from app.cache import metadata_cache
 from app.main import app
+from app.odata.model import ServiceModel
 from app.parser.security import FetchedResource, FetchHttpError, SecurityError
 from app.rate_limit import limiter
 from app.usage.context import UsageTracker
@@ -155,6 +158,38 @@ def test_parse_error_is_400_with_event(client: TestClient, recorder: ListRecorde
     assert "root element is <root>" in r.json()["detail"]
     ev = recorder.events[-1]
     assert ev.status == "parse_error" and ev.status_code == 400
+
+
+def test_model_response_is_what_fastapi_would_send(client: TestClient) -> None:
+    # The endpoints return pre-serialized JSON; it must equal FastAPI's own
+    # response_model serialization (validate, then dump) byte for byte.
+    r = client.post("/api/metadata/upload", files={"file": ("nw.xml", NORTHWIND_V4, "application/xml")})
+    assert r.status_code == 200 and r.headers["content-type"] == "application/json"
+    model = metadata_module.get_stored(r.json()["metadata_id"]).model
+    via_fastapi = TypeAdapter(ServiceModel).dump_json(ServiceModel.model_validate(model.model_dump()))
+    assert r.content == via_fastapi
+    assert client.get(f"/api/metadata/{model.metadata_id}").content == via_fastapi
+
+
+def test_parsing_leaves_the_garbage_collector_as_it_was(client: TestClient) -> None:
+    assert gc.isenabled()
+    client.post("/api/metadata/upload", files={"file": ("nw.xml", NORTHWIND_V2, "application/xml")})
+    client.post("/api/metadata/text", json={"content": "<root/>", "filename": "x.xml"})
+    assert gc.isenabled()
+
+    with metadata_module._gc_paused():
+        with metadata_module._gc_paused():
+            assert not gc.isenabled()
+        assert not gc.isenabled()  # the outer (concurrent) parse is still running
+    assert gc.isenabled()
+
+    gc.disable()
+    try:
+        with metadata_module._gc_paused():
+            pass
+        assert not gc.isenabled()  # stays off when it was off before
+    finally:
+        gc.enable()
 
 
 def test_markdown_fence_is_removed_with_a_notice(client: TestClient) -> None:

@@ -62,6 +62,18 @@ class TtlCache(Generic[T]):
             ):
                 self._drop(next(iter(self._store)))
 
+    def reserve(self, size: int) -> None:
+        """Evict the oldest entries until ``size`` more bytes fit the budget.
+
+        Call before building a large value: ``put`` only evicts afterwards, so the
+        old entries and the new value's working memory would otherwise coexist.
+        """
+        if not self._max_bytes:
+            return
+        with self._lock:
+            while self._store and self._bytes + size > self._max_bytes:
+                self._drop(next(iter(self._store)))
+
     def _drop(self, key: str) -> None:
         entry = self._store.pop(key, None)
         if entry is not None:

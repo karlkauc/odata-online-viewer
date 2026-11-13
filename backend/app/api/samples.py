@@ -3,16 +3,16 @@ their metadata for when the live service is down."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from functools import lru_cache
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 
-from app.api.metadata import _parse_and_store, load_from_url
+from app.api.metadata import _parse_and_store, _respond_in_thread, load_from_url, model_response
 from app.odata.model import ServiceModel
 from app.rate_limit import READ_LIMIT, WRITE_LIMIT, limiter
 
@@ -59,13 +59,13 @@ async def list_samples(request: Request) -> SamplesResponse:
 
 @router.post("/samples/{sample_id}/load", response_model=ServiceModel)
 @limiter.limit(WRITE_LIMIT)
-async def load_sample(request: Request, sample_id: str, live: bool = True) -> ServiceModel:
+async def load_sample(request: Request, sample_id: str, live: bool = True) -> Response:
     """Load a sample: from the live service when possible (so the data explorer
     works), else from the bundled snapshot."""
     entry = _find(sample_id)
     if live and entry.get("service_url"):
         try:
-            return await asyncio.to_thread(load_from_url, entry["service_url"], None, source="sample")
+            return await _respond_in_thread(load_from_url, entry["service_url"], None, source="sample")
         except HTTPException as exc:
             logger.warning("live sample %s unavailable: %s", sample_id, exc.detail)
             notice = (
@@ -75,9 +75,11 @@ async def load_sample(request: Request, sample_id: str, live: bool = True) -> Se
     else:
         notice = None
     path = SAMPLES_DIR / entry["file"]
-    return _parse_and_store(
-        path.read_bytes(),
-        filename=entry["file"],
-        source="sample",
-        notices=[notice] if notice else None,
+    return model_response(
+        _parse_and_store(
+            path.read_bytes(),
+            filename=entry["file"],
+            source="sample",
+            notices=[notice] if notice else None,
+        )
     )

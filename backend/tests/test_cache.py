@@ -51,3 +51,19 @@ def test_byte_budget_evicts_the_oldest_entries() -> None:
     assert cache.get("b") is not None
     cache.put("big", "big", size=500)
     assert len(cache) == 1 and cache.get("big") is not None
+
+
+def test_reserve_evicts_before_a_large_value_is_built() -> None:
+    cache = TtlCache(max_entries=10, ttl_seconds=60, max_bytes=100)
+    cache.put("a", "a", size=40)
+    cache.put("b", "b", size=40)
+    cache.reserve(20)
+    assert len(cache) == 2  # 80 + 20 fits
+    cache.reserve(30)
+    assert cache.get("a") is None and cache.get("b") is not None
+    cache.reserve(500)
+    assert len(cache) == 0
+    unbounded = TtlCache(max_entries=10, ttl_seconds=60)
+    unbounded.put("a", "a", size=40)
+    unbounded.reserve(10**9)
+    assert len(unbounded) == 1
